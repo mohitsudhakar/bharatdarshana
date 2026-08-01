@@ -16,6 +16,15 @@ create table if not exists public.invoice_submissions (
   -- Customer
   customer_name text,
   phone text,
+  address text,
+  
+  -- Payment & status
+  payment_mode text,
+  order_status text default 'paid',
+  deleted boolean default false,
+  
+  -- Discount (percentage, default 10)
+  discount_percent numeric default 10,
   
   -- Books ordered (JSON arrays - matching the form structure)
   selected_books jsonb default '[]'::jsonb,
@@ -37,6 +46,9 @@ create policy "Anyone can insert" on public.invoice_submissions
 
 create policy "Anyone can read" on public.invoice_submissions
   for select using (true);
+
+create policy "Anyone can update" on public.invoice_submissions
+  for update using (true) with check (true);
 
 -- Auto-update search_vector before insert
 create or replace function public.update_search_vector()
