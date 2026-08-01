@@ -5,6 +5,7 @@
 
 import type { NextPage } from 'next';
 import { useState, FormEvent, useEffect, useCallback } from 'react';
+import { SPECIAL_ISSUES } from '@/lib/types';
 
 // ---------- Types ----------
 interface Submission {
@@ -17,6 +18,8 @@ interface Submission {
   address: string | null;
   payment_mode: string | null;
   order_status: string | null;
+  deleted: boolean | null;
+  discount_percent: number | null;
   selected_books: any[];
   search_vector: string | null;
   created_at: string;
@@ -51,9 +54,12 @@ async function searchSubmissions(query: string): Promise<Submission[]> {
   if (!res.ok) return [];
   const all: Submission[] = await res.json();
   
-  if (!query.trim()) return all;
+  // Filter out deleted records
+  const active = all.filter(r => !r.deleted);
+  
+  if (!query.trim()) return active;
   const q = query.toLowerCase();
-  return all.filter(r =>
+  return active.filter(r =>
     (r.customer_name || '').toLowerCase().includes(q) ||
     (r.phone || '').toLowerCase().includes(q) ||
     (r.search_vector || '').toLowerCase().includes(q) ||
@@ -63,12 +69,12 @@ async function searchSubmissions(query: string): Promise<Submission[]> {
   );
 }
 
-async function getSubmissions(): Promise<Submission[]> {
+async function getSubmissions(includeDeleted = false): Promise<Submission[]> {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (!url || !key) return [];
   
-  const res = await fetch(`${url}/rest/v1/invoice_submissions?select=*&order=created_at.desc&limit=50`, {
+  const res = await fetch(`${url}/rest/v1/invoice_submissions?select=*&order=created_at.desc&limit=1000`, {
     headers: {
       'apikey': key,
       'Authorization': `Bearer ${key}`,
@@ -76,7 +82,8 @@ async function getSubmissions(): Promise<Submission[]> {
     },
   });
   if (!res.ok) return [];
-  return res.json();
+  const all = await res.json();
+  return includeDeleted ? all : all.filter((r: Submission) => !r.deleted);
 }
 
 async function submitForm(data: SubmitPayload): Promise<{ success: boolean; error?: string; id?: string | null }> {
@@ -112,6 +119,7 @@ interface SubmitPayload {
   address?: string;
   payment_mode?: string;
   order_status?: string;
+  discount_percent?: number;
   selected_books: { book: string; volumes: number[]; cost?: number }[];
 }
 
@@ -122,20 +130,10 @@ interface Toast {
 }
 
 const App: NextPage = () => {
-  const [activeTab, setActiveTab] = useState<'form' | 'search' | 'records' | 'analytics'>('form');
+  const [activeTab, setActiveTab] = useState<'form' | 'search' | 'records' | 'analytics' | 'reports'>('form');
   const [invoiceCounter, setInvoiceCounter] = useState(0);
-  const [isLoggedIn, setIsLoggedIn] = useState(() => {
-    if (typeof document !== 'undefined') {
-      return document.cookie.includes('bd_auth=1');
-    }
-    return false;
-  });
-  const [showLogin, setShowLogin] = useState(() => {
-    if (typeof document !== 'undefined') {
-      return !document.cookie.includes('bd_auth=1');
-    }
-    return true;
-  });
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [showLogin, setShowLogin] = useState(true);
   const [loginForm, setLoginForm] = useState({ username: '', password: '' });
   const [loginError, setLoginError] = useState('');
   
@@ -149,7 +147,9 @@ const App: NextPage = () => {
     address: '',
     paymentMode: 'UPI' as 'UPI' | 'NEFT' | 'CASH' | 'Cheque' | 'DD' | 'M.O',
   });
+  const [discountPercent, setDiscountPercent] = useState(10);
   const [selectedItems, setSelectedItems] = useState<Record<string, number[]>>({});
+  const [selectedSpecialIssues, setSelectedSpecialIssues] = useState<Record<string, number>>({});
   const [formCosts, setFormCosts] = useState<Record<string, string>>({});
   const [setCounts, setSetCounts] = useState<Record<string, number>>({});
   const [submitting, setSubmitting] = useState(false);
@@ -162,9 +162,12 @@ const App: NextPage = () => {
   const [searchResults, setSearchResults] = useState<Submission[]>([]);
   const [allRecords, setAllRecords] = useState<Submission[]>([]);
   const [recordsLoading, setRecordsLoading] = useState(false);
+  const [recordsFilter, setRecordsFilter] = useState<'all' | 'cancelled'>('all');
 
   // Analytics state
-  const [period, setPeriod] = useState<'last_week' | 'last_month' | 'last_3m' | 'all'>('last_week');
+  const [period, setPeriod] = useState<'last_week' | 'last_month' | 'last_3m' | 'all' | 'custom'>('last_week');
+  const [customFrom, setCustomFrom] = useState('');
+  const [customTo, setCustomTo] = useState('');
 
   function getMonthKey(ts: string): string { return ts.slice(0, 7); }
   function formatMonth(key: string): string {
@@ -172,22 +175,44 @@ const App: NextPage = () => {
     const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
     return `${months[parseInt(m, 10) - 1]} ${y}`;
   }
+  function fmtDate(d: Date): string {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+  function formatDateLabel(s: string): string {
+    if (!s) return '—';
+    const [y, m, d] = s.split('-');
+    const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    return `${parseInt(d, 10)} ${months[parseInt(m, 10) - 1]} ${y}`;
+  }
 
   const filtered = (() => {
     if (allRecords.length === 0) return [];
+    if (period === 'custom') {
+      let from = customFrom ? new Date(`${customFrom}T00:00:00`) : null;
+      let to = customTo ? new Date(`${customTo}T23:59:59.999`) : null;
+      if (from && to && from > to) { const t = from; from = to; to = t; }
+      return allRecords.filter(r => !r.deleted && (!from || new Date(r.created_at) >= from) && (!to || new Date(r.created_at) <= to));
+    }
     const now = new Date();
     let cutoff: Date;
     if (period === 'last_week') cutoff = new Date(Date.now() - 7 * 86400000);
     else if (period === 'last_month') cutoff = new Date(now.getFullYear(), now.getMonth() - 1, 1);
     else if (period === 'last_3m') cutoff = new Date(now.getFullYear(), now.getMonth() - 3, 1);
     else cutoff = new Date(0);
-    return allRecords.filter(r => new Date(r.created_at) >= cutoff);
+    return allRecords.filter(r => !r.deleted && new Date(r.created_at) >= cutoff);
   })();
+
+  const recordsActive = allRecords.filter(r => !r.deleted);
+  const recordsCancelled = allRecords.filter(r => r.deleted || r.order_status === 'cancelled');
+  const visibleRecords = recordsFilter === 'all' ? recordsActive : recordsCancelled;
+
+  const rangeLabel = period === 'last_week' ? 'Last 7 days' : period === 'last_month' ? 'This month' : period === 'last_3m' ? 'Last 3 months' : period === 'all' ? 'All time' : `${formatDateLabel(customFrom)} → ${formatDateLabel(customTo)}`;
 
   const aggregated = (() => {
     const acc: Record<string, { book: string; volCount: number; sets: number; buyers: Set<string>; revenue: number; setsByMonth: Record<string, number> }> = {};
     filtered.forEach(r => {
       if (!r.selected_books?.length) return;
+      const discountFactor = 1 - (r.discount_percent ?? 10) / 100;
       (r.selected_books as any[]).forEach(b => {
         if (!b.book) return;
         const vc = b.volumes?.length || 1;
@@ -195,7 +220,7 @@ const App: NextPage = () => {
         if (!acc[key]) acc[key] = { book: b.book, volCount: vc, sets: 0, buyers: new Set(), revenue: 0, setsByMonth: {} };
         acc[key].sets += 1;
         acc[key].buyers.add(r.id);
-        acc[key].revenue += (b.cost || 200) * vc;
+        acc[key].revenue += (b.cost || 200) * vc * discountFactor;
         acc[key].setsByMonth[getMonthKey(r.created_at)] = (acc[key].setsByMonth[getMonthKey(r.created_at)] || 0) + 1;
       });
     });
@@ -203,9 +228,10 @@ const App: NextPage = () => {
   })();
 
   const totalRevenue = filtered.reduce((s, r) => {
+    const discountFactor = 1 - (r.discount_percent ?? 10) / 100;
     return s + ((r.selected_books as any[] || []).reduce(
       (sub, b) => sub + ((b.cost || 200) * (b.volumes?.length || 1)), 0
-    ));
+    ) * discountFactor);
   }, 0);
 
   // Toast helper
@@ -290,7 +316,7 @@ const App: NextPage = () => {
     if (!isLoggedIn) return;
     setRecordsLoading(true);
     try {
-      const all = await getSubmissions();
+      const all = await getSubmissions(true);
       setAllRecords(all);
     } finally {
       setRecordsLoading(false);
@@ -334,11 +360,20 @@ const App: NextPage = () => {
       address: rec.address || '',
       paymentMode: (rec.payment_mode as any) || 'UPI',
     });
+    setDiscountPercent(rec.discount_percent ?? 10);
     // Restore selected items + costs + set counts from selected_books
     const items: Record<string, number[]> = {};
     const costs: Record<string, string> = {};
     const counts: Record<string, number> = {};
+    const specialItems: Record<string, number> = {};
     (rec.selected_books as any[] || []).forEach((b: any) => {
+      // Check if this is a special issue (single volume, has cost, not a multi-volume set)
+      const isSpecialIssue = b.volumes?.length === 1 && SPECIAL_ISSUES.some(s => s.name === b.book);
+      if (isSpecialIssue) {
+        specialItems[b.book] = (specialItems[b.book] || 0) + 1;
+        if (b.cost) costs[b.book] = String(b.cost);
+        return;
+      }
       if (!items[b.book]) {
         items[b.book] = [...(b.volumes || [])];
         counts[b.book] = 0;
@@ -347,6 +382,7 @@ const App: NextPage = () => {
       counts[b.book] = (counts[b.book] || 0) + 1;
     });
     setSelectedItems(items);
+    setSelectedSpecialIssues(specialItems);
     setFormCosts(costs);
     setSetCounts(counts);
     setActiveTab('form');
@@ -354,36 +390,67 @@ const App: NextPage = () => {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('Delete this record? This cannot be undone.')) return;
+    if (!confirm('Cancel this invoice? It will be marked as cancelled but retained in the database.')) return;
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
     const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
     if (!url || !key) return;
     try {
       const res = await fetch(`${url}/rest/v1/invoice_submissions?id=eq.${encodeURIComponent(id)}`, {
-        method: 'DELETE',
+        method: 'PATCH',
         headers: {
           'apikey': key,
           'Authorization': `Bearer ${key}`,
           'Content-Type': 'application/json',
           'Prefer': 'return=representation',
         },
+        body: JSON.stringify({ deleted: true, order_status: 'cancelled' }),
       });
       if (res.ok) {
-        setAllRecords(prev => prev.filter(r => r.id !== id));
-        addToast('🗑️ Record deleted');
+        setAllRecords(prev => prev.map(r => r.id === id ? { ...r, deleted: true, order_status: 'cancelled' } : r));
+        addToast('🗑️ Invoice cancelled (retained in database)');
       } else {
         const err = await res.text().catch(() => 'Unknown error');
-        addToast(`✗ Delete failed: ${res.status}`);
+        addToast(`✗ Cancel failed: ${res.status}`);
       }
     } catch(e) {
-      addToast('✗ Delete failed');
+      addToast('✗ Cancel failed');
+    }
+  };
+
+  const handleRestore = async (id: string) => {
+    if (!confirm('Restore this cancelled invoice? It will reappear in Records as paid.')) return;
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    if (!url || !key) return;
+    try {
+      const res = await fetch(`${url}/rest/v1/invoice_submissions?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: {
+          'apikey': key,
+          'Authorization': `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'return=representation',
+        },
+        body: JSON.stringify({ deleted: false, order_status: 'paid' }),
+      });
+      if (res.ok) {
+        setAllRecords(prev => prev.map(r => r.id === id ? { ...r, deleted: false, order_status: 'paid' } : r));
+        addToast('↩️ Invoice restored');
+      } else {
+        const err = await res.text().catch(() => 'Unknown error');
+        addToast(`✗ Restore failed: ${res.status}`);
+      }
+    } catch(e) {
+      addToast('✗ Restore failed');
     }
   };
 
   const handleCancelEdit = () => {
     setEditingId(null);
     setForm({ invoiceNumber: '', bdMembershipNo: '', date: new Date().toISOString().split('T')[0], customerName: '', phone: '', address: '', paymentMode: 'UPI' });
+    setDiscountPercent(10);
     setSelectedItems({});
+    setSelectedSpecialIssues({});
     setFormCosts({});
     setSetCounts({});
     addToast('✕ Edit cancelled');
@@ -413,6 +480,17 @@ const App: NextPage = () => {
       return Array.from({ length: count }, () => ({ book, volumes, cost }));
     });
     
+    // Add selected special issues
+    const specialBooks = Object.entries(selectedSpecialIssues)
+      .filter(([_, count]) => count > 0)
+      .flatMap(([name, count]) => {
+        const issue = SPECIAL_ISSUES.find(s => s.name === name);
+        const cost = issue?.price ?? 200;
+        return Array.from({ length: count }, () => ({ book: name, volumes: [1], cost }));
+      });
+    
+    const allBooks = [...books, ...specialBooks];
+    
     const payload: SubmitPayload = {
       invoice_number: editingId ? form.invoiceNumber : `BD-${invoiceCounter + 1}`,
       bd_membership_no: form.bdMembershipNo || undefined,
@@ -422,7 +500,8 @@ const App: NextPage = () => {
       address: form.address || undefined,
       payment_mode: form.paymentMode,
       order_status: 'paid',
-      selected_books: books,
+      discount_percent: discountPercent,
+      selected_books: allBooks,
     };
     
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -464,6 +543,8 @@ const App: NextPage = () => {
       }
       setForm({ ...form, customerName: '', phone: '', address: '', invoiceNumber: '', bdMembershipNo: '' });
       setSelectedItems({});
+      setSelectedSpecialIssues({});
+      setDiscountPercent(10);
       setFormCosts({});
       setSetCounts({});
       setLastSubmittedId(result.id ?? null);
@@ -547,18 +628,18 @@ const App: NextPage = () => {
 
       {/* Tabs */}
       <div style={{ display: 'flex', gap: 4, marginBottom: 20 }}>
-        {(['form', 'search', 'records', 'analytics'] as const).map(key => (
+        {(['form', 'search', 'records', 'analytics', 'reports'] as const).map(key => (
           <button
             key={key}
-            onClick={() => { setActiveTab(key); if (key !== 'form') handleLoadAll(); }}
+            onClick={() => { setActiveTab(key); if (key === 'analytics' && period === 'custom') setPeriod('last_week'); if (key !== 'form') handleLoadAll(); }}
             style={{
               flex: 1, padding: '10px 8px', border: 'none', borderRadius: 6,
-              cursor: 'pointer', fontWeight: 600, fontSize: 13,
+              cursor: 'pointer', fontWeight: 600, fontSize: 12,
               background: activeTab === key ? '#d4a574' : '#f0e6d8',
               color: activeTab === key ? '#fff' : '#5c3d2e',
             }}
           >
-            {key === 'form' ? '📝 Order Form' : key === 'search' ? '🔍 AI Search' : key === 'records' ? '📋 All Records' : '📊 Analytics'}
+            {key === 'form' ? '📝 Order' : key === 'search' ? '🔍 Search' : key === 'records' ? '📋 Records' : key === 'analytics' ? '📊 Analytics' : '📈 Reports'}
           </button>
         ))}
       </div>
@@ -610,6 +691,30 @@ const App: NextPage = () => {
                 <option key={mode} value={mode}>{mode}</option>
               ))}
             </select>
+          </div>
+
+          {/* Discount */}
+          <div style={{ width: '100%', marginBottom: 16 }}>
+            <label style={{ fontSize: 12, fontWeight: 600, color: '#7a6555', display: 'block', marginBottom: 4 }}>Discount (%)</label>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                type="number"
+                min="0"
+                max="100"
+                value={discountPercent}
+                onChange={e => setDiscountPercent(Math.min(100, Math.max(0, parseFloat(e.target.value) || 0)))}
+                style={{
+                  width: 80, padding: '8px 10px', border: '1px solid #ccc', borderRadius: 6,
+                  fontSize: 14, boxSizing: 'border-box', background: '#fff', textAlign: 'right',
+                }}
+              />
+              <span style={{ fontSize: 14, color: '#7a6555' }}>%</span>
+              {discountPercent > 0 && (
+                <span style={{ fontSize: 12, color: '#b8860b', fontWeight: 600 }}>
+                  (₹{discountPercent} off per ₹100)
+                </span>
+              )}
+            </div>
           </div>
 
           {/* Book items */}
@@ -672,6 +777,50 @@ const App: NextPage = () => {
             </div>
           ))}
 
+          {/* Special Issues (from brochure) */}
+          <h3 style={{ margin: '20px 0 8px', color: '#5c3d2e', fontSize: 16 }}>Special Issues (Other Books)</h3>
+          <p style={{ fontSize: 12, color: '#7a6555', margin: '0 0 12px' }}>From brochure back page — add quantity for each title ordered</p>
+          {SPECIAL_ISSUES.map((issue, idx) => (
+            <div key={idx} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, padding: '6px 10px', background: '#fff', borderRadius: 6, border: '1px solid #eee' }}>
+              <span style={{ fontSize: 13, fontWeight: 500, flex: 1 }}>{issue.name}</span>
+              <span style={{ fontSize: 12, color: '#7a6555', marginRight: 8 }}>₹{issue.price}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <button
+                  type="button"
+                  onClick={() => setSelectedSpecialIssues(prev => {
+                    const cur = prev[issue.name] || 0;
+                    if (cur <= 1) {
+                      const copy = { ...prev };
+                      delete copy[issue.name];
+                      return copy;
+                    }
+                    return { ...prev, [issue.name]: cur - 1 };
+                  })}
+                  disabled={!(selectedSpecialIssues[issue.name] || 0)}
+                  style={{
+                    width: 28, height: 28, border: '1px solid #ccc', borderRadius: 4,
+                    background: '#f5f5f5', cursor: 'pointer', fontSize: 14, fontWeight: 600,
+                    color: (selectedSpecialIssues[issue.name] || 0) ? '#333' : '#ccc',
+                  }}
+                >−</button>
+                <span style={{ width: 24, textAlign: 'center', fontSize: 14, fontWeight: 600 }}>
+                  {selectedSpecialIssues[issue.name] || 0}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedSpecialIssues(prev => ({
+                    ...prev, [issue.name]: (prev[issue.name] || 0) + 1
+                  }))}
+                  style={{
+                    width: 28, height: 28, border: '1px solid #27ae60', borderRadius: 4,
+                    background: '#eafaf1', cursor: 'pointer', fontSize: 14, fontWeight: 600,
+                    color: '#27ae60',
+                  }}
+                >+</button>
+              </div>
+            </div>
+          ))}
+
           {/* Submit / Update / Cancel */}
           {editingId && (
             <button
@@ -687,7 +836,7 @@ const App: NextPage = () => {
           )}
           <button
             type="submit"
-            disabled={submitting || Object.keys(selectedItems).length === 0}
+            disabled={submitting || (Object.keys(selectedItems).length === 0 && Object.keys(selectedSpecialIssues).length === 0)}
             style={{
               width: '100%', padding: 14, marginTop: 12, border: 'none', borderRadius: 8,
               background: submitting || Object.keys(selectedItems).length === 0 ? '#ccc' : editingId ? '#27ae60' : '#d4a574',
@@ -721,7 +870,7 @@ const App: NextPage = () => {
           )}
 
           {/* Summary */}
-          {Object.keys(selectedItems).length > 0 && (
+          {(Object.keys(selectedItems).length > 0 || Object.keys(selectedSpecialIssues).length > 0) && (
             <div style={{ marginTop: 16, padding: 12, background: '#fff', borderRadius: 6, fontSize: 13 }}>
               <strong>Order Summary:</strong>
               <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>
@@ -736,7 +885,52 @@ const App: NextPage = () => {
                     </li>
                   );
                 })}
+                {Object.entries(selectedSpecialIssues).filter(([_, qty]) => qty > 0).map(([name, qty]) => {
+                  const issue = SPECIAL_ISSUES.find(s => s.name === name);
+                  const price = issue?.price ?? 0;
+                  return (
+                    <li key={name} style={{ marginBottom: 4 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span>{name} × {qty}</span>
+                        <span style={{ fontWeight: 600, color: '#b8860b' }}>₹{price.toLocaleString('en-IN')} × {qty} = ₹{(price * qty).toLocaleString('en-IN')}</span>
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
+              {(() => {
+                const regular = Object.entries(selectedItems).reduce((sum, [book, vols]) => {
+                  const cost = formCosts[book] ? parseFloat(formCosts[book]) : 200;
+                  return sum + cost * vols.length;
+                }, 0);
+                const special = Object.entries(selectedSpecialIssues).reduce((sum, [name, qty]) => {
+                  const issue = SPECIAL_ISSUES.find(s => s.name === name);
+                  return sum + (issue?.price ?? 0) * qty;
+                }, 0);
+                const subtotal = regular + special;
+                const discount = subtotal * (discountPercent / 100);
+                const total = subtotal - discount;
+                return (
+                  <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid #e0d5c5' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                      <span style={{ color: '#7a6555' }}>Subtotal</span>
+                      <span style={{ fontWeight: 600 }}>₹{subtotal.toLocaleString('en-IN')}</span>
+                    </div>
+                    {discountPercent > 0 && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                        <span style={{ color: '#e74c3c' }}>Discount ({discountPercent}%)</span>
+                        <span style={{ fontWeight: 600, color: '#e74c3c' }}>−₹{discount.toLocaleString('en-IN')}</span>
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span style={{ fontWeight: 700, color: '#5c3d2e' }}>Total</span>
+                      <span style={{ fontWeight: 700, color: '#27ae60', fontSize: 15 }}>
+                        ₹{total.toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
         </form>
@@ -801,11 +995,27 @@ const App: NextPage = () => {
       {/* ─── RECORDS TAB ─── */}
       {activeTab === 'records' && (
         <div style={{ background: '#faf6f1', padding: 20, borderRadius: 10, border: '1px solid #e0d5c5' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-            <h3 style={{ margin: 0, color: '#5c3d2e' }}>📋 All Records ({recordsLoading ? '...' : allRecords.length})</h3>
-            <button onClick={handleLoadAll} disabled={recordsLoading} style={{ padding: '6px 14px', background: recordsLoading ? '#ccc' : '#5c3d2e', color: '#fff', border: 'none', borderRadius: 6, cursor: recordsLoading ? 'not-allowed' : 'pointer', fontSize: 13 }}>
-              {recordsLoading ? 'Loading...' : 'Refresh'}
-            </button>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 8 }}>
+            <h3 style={{ margin: 0, color: '#5c3d2e' }}>
+              📋 {recordsFilter === 'all' ? `All Records (${recordsLoading ? '...' : recordsActive.length})` : `Cancelled (${recordsLoading ? '...' : recordsCancelled.length})`}
+            </h3>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: 4 }}>
+                {(['all', 'cancelled'] as const).map(f => (
+                  <button key={f} onClick={() => setRecordsFilter(f)} style={{
+                    padding: '5px 12px', borderRadius: 6, border: '1px solid #d4a574',
+                    background: recordsFilter === f ? '#5c3d2e' : '#fff',
+                    color: recordsFilter === f ? '#fff' : '#5c3d2e',
+                    cursor: 'pointer', fontSize: 12, fontWeight: 600,
+                  }}>
+                    {f === 'all' ? 'All' : 'Cancelled'}
+                  </button>
+                ))}
+              </div>
+              <button onClick={handleLoadAll} disabled={recordsLoading} style={{ padding: '6px 14px', background: recordsLoading ? '#ccc' : '#5c3d2e', color: '#fff', border: 'none', borderRadius: 6, cursor: recordsLoading ? 'not-allowed' : 'pointer', fontSize: 13 }}>
+                {recordsLoading ? 'Loading...' : 'Refresh'}
+              </button>
+            </div>
           </div>
           
           {/* Loading bar */}
@@ -828,10 +1038,12 @@ const App: NextPage = () => {
                 </div>
               </div>
             ))
-          ) : allRecords.length === 0 ? (
-            <p style={{ textAlign: 'center', color: '#999', padding: 40 }}>No records yet. Fill out the Order Form first.</p>
+          ) : visibleRecords.length === 0 ? (
+            <p style={{ textAlign: 'center', color: '#999', padding: 40 }}>
+              {recordsFilter === 'cancelled' ? 'No cancelled invoices.' : 'No records yet. Fill out the Order Form first.'}
+            </p>
           ) : (
-            allRecords.map(rec => (
+            visibleRecords.map(rec => (
               <div key={rec.id} style={{ background: '#fff', border: '1px solid #e0d5c5', borderRadius: 8, padding: 12, marginBottom: 8 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#999', marginBottom: 4 }}>
                   <span>{rec.created_at ? new Date(rec.created_at).toLocaleString() : '—'}</span>
@@ -845,18 +1057,29 @@ const App: NextPage = () => {
                     >
                       🖨️ Print
                     </a>
-                    <button
-                      onClick={() => handleEdit(rec)}
-                      style={{ color: '#3498db', textDecoration: 'none', fontWeight: 600, fontSize: 12, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
-                    >
-                      ✏️ Edit
-                    </button>
-                    <button
-                      onClick={() => handleDelete(rec.id)}
-                      style={{ color: '#e74c3c', textDecoration: 'none', fontWeight: 600, fontSize: 12, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
-                    >
-                      🗑️ Delete
-                    </button>
+                    {recordsFilter === 'cancelled' ? (
+                      <button
+                        onClick={() => handleRestore(rec.id)}
+                        style={{ color: '#27ae60', textDecoration: 'none', fontWeight: 600, fontSize: 12, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+                      >
+                        ↩️ Restore
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          onClick={() => handleEdit(rec)}
+                          style={{ color: '#3498db', textDecoration: 'none', fontWeight: 600, fontSize: 12, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+                        >
+                          ✏️ Edit
+                        </button>
+                        <button
+                          onClick={() => handleDelete(rec.id)}
+                          style={{ color: '#e74c3c', textDecoration: 'none', fontWeight: 600, fontSize: 12, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+                        >
+                          🗑️ Cancel
+                        </button>
+                      </>
+                    )}
                   </span>
                 </div>
                 <div style={{ fontWeight: 600 }}>{rec.customer_name || '—'}</div>
@@ -870,12 +1093,12 @@ const App: NextPage = () => {
                   )}
                   <span style={{
                     fontSize: 11, padding: '2px 8px', borderRadius: 4, fontWeight: 600,
-                    background: rec.order_status === 'delivered' ? '#d4edda' : '#fff3cd',
-                    color: rec.order_status === 'delivered' ? '#155724' : '#856404',
+                    background: rec.order_status === 'delivered' ? '#d4edda' : rec.order_status === 'cancelled' ? '#f8d7da' : '#fff3cd',
+                    color: rec.order_status === 'delivered' ? '#155724' : rec.order_status === 'cancelled' ? '#721c24' : '#856404',
                   }}>
-                    {rec.order_status === 'delivered' ? '✓ Delivered' : rec.order_status || 'paid'}
+                    {rec.order_status === 'delivered' ? '✓ Delivered' : rec.order_status === 'cancelled' ? '✕ Cancelled' : rec.order_status || 'paid'}
                   </span>
-                  {rec.order_status !== 'delivered' && (
+                  {recordsFilter === 'all' && rec.order_status !== 'delivered' && (
                     <button
                       onClick={() => handleUpdateStatus(rec.id, 'delivered')}
                       style={{
@@ -971,6 +1194,183 @@ const App: NextPage = () => {
                 </tbody>
               </table>
             </div>
+          )}
+        </div>
+      )}
+
+      {/* ─── REPORTS TAB ─── */}
+      {activeTab === 'reports' && (
+        <div style={{ background: '#faf6f1', padding: 20, borderRadius: 10, border: '1px solid #e0d5c5' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+            <h3 style={{ margin: 0, color: '#5c3d2e' }}>📈 Reports</h3>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {(['weekly', 'monthly', 'custom'] as const).map(p => (
+                <button key={p} onClick={() => {
+                  if (p === 'custom') {
+                    const now = new Date();
+                    setCustomFrom(fmtDate(new Date(now.getFullYear(), now.getMonth(), 1)));
+                    setCustomTo(fmtDate(now));
+                    setPeriod('custom');
+                  } else {
+                    setPeriod(p === 'weekly' ? 'last_week' : 'last_month');
+                  }
+                }} style={{
+                  padding: '5px 12px', borderRadius: 6, border: '1px solid #d4a574',
+                  background: (period === 'last_week' && p === 'weekly') || (period === 'last_month' && p === 'monthly') || (period === 'custom' && p === 'custom') ? '#5c3d2e' : '#fff',
+                  color: (period === 'last_week' && p === 'weekly') || (period === 'last_month' && p === 'monthly') || (period === 'custom' && p === 'custom') ? '#fff' : '#5c3d2e',
+                  cursor: 'pointer', fontSize: 12, fontWeight: 600,
+                }}>
+                  {p === 'weekly' ? 'This Week' : p === 'monthly' ? 'This Month' : 'Custom'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Range indicator + custom date pickers */}
+          <p style={{ fontSize: 12, color: '#7a6555', margin: '0 0 16px' }}>Showing: {rangeLabel}</p>
+          {period === 'custom' && (
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 16, flexWrap: 'wrap' }}>
+              <label style={{ fontSize: 12, fontWeight: 600, color: '#7a6555' }}>From</label>
+              <input type="date" value={customFrom} onChange={e => setCustomFrom(e.target.value)} style={{ padding: '6px 10px', border: '1px solid #ccc', borderRadius: 6, fontSize: 13 }} />
+              <label style={{ fontSize: 12, fontWeight: 600, color: '#7a6555' }}>To</label>
+              <input type="date" value={customTo} onChange={e => setCustomTo(e.target.value)} style={{ padding: '6px 10px', border: '1px solid #ccc', borderRadius: 6, fontSize: 13 }} />
+            </div>
+          )}
+
+          {/* Summary cards */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10, marginBottom: 20 }}>
+            <div style={{ background: '#5c3d2e', color: '#fff', padding: 12, borderRadius: 8 }}>
+              <div style={{ fontSize: 11, opacity: 0.8 }}>Total Invoices</div>
+              <div style={{ fontSize: 22, fontWeight: 700 }}>{filtered.length}</div>
+            </div>
+            <div style={{ background: '#d4a574', color: '#5c3d2e', padding: 12, borderRadius: 8 }}>
+              <div style={{ fontSize: 11, opacity: 0.8 }}>Total Revenue</div>
+              <div style={{ fontSize: 22, fontWeight: 700 }}>₹{totalRevenue.toLocaleString('en-IN')}</div>
+            </div>
+            <div style={{ background: '#fff', color: '#5c3d2e', padding: 12, borderRadius: 8, border: '1px solid #e0d5c5' }}>
+              <div style={{ fontSize: 11, color: '#999' }}>Avg. Order</div>
+              <div style={{ fontSize: 22, fontWeight: 700 }}>
+                ₹{filtered.length > 0 ? Math.round(totalRevenue / filtered.length).toLocaleString('en-IN') : '—'}
+              </div>
+            </div>
+            <div style={{ background: '#fff', color: '#5c3d2e', padding: 12, borderRadius: 8, border: '1px solid #e0d5c5' }}>
+              <div style={{ fontSize: 11, color: '#999' }}>Cancelled</div>
+              <div style={{ fontSize: 22, fontWeight: 700 }}>
+                {allRecords.filter(r => r.deleted || r.order_status === 'cancelled').length}
+              </div>
+            </div>
+          </div>
+
+          {/* Detailed report table */}
+          {filtered.length === 0 ? (
+            <p style={{ textAlign: 'center', color: '#999', padding: 24 }}>No data for this period.</p>
+          ) : (
+            <>
+              <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h4 style={{ margin: 0, color: '#5c3d2e', fontSize: 14 }}>Invoice Details</h4>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    onClick={() => {
+                      const rows = [
+                        ['Invoice #', 'Date', 'Customer', 'Phone', 'Items', 'Subtotal', 'Discount', 'Total', 'Status', 'Payment'],
+                        ...filtered.map(r => {
+                          const total = (r.selected_books as any[] || []).reduce((s: number, b: any) => s + ((b.cost || 200) * (b.volumes?.length || 1)), 0);
+                          const discountPct = r.discount_percent ?? 10;
+                          const discountAmt = total * (discountPct / 100);
+                          const finalTotal = total - discountAmt;
+                          return [
+                            r.invoice_number || '—',
+                            r.date || '—',
+                            r.customer_name || '—',
+                            r.phone || '—',
+                            (r.selected_books as any[] || []).map((b: any) => `${b.book}(${b.volumes?.length || 1})`).join(', '),
+                            `₹${total.toLocaleString('en-IN')}`,
+                            discountPct > 0 ? `−₹${Math.round(discountAmt).toLocaleString('en-IN')} (${discountPct}%)` : '—',
+                            `₹${Math.round(finalTotal).toLocaleString('en-IN')}`,
+                            r.order_status || 'paid',
+                            r.payment_mode || '—',
+                          ];
+                        })
+                      ];
+                      const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
+                      const blob = new Blob([csv], { type: 'text/csv' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `bharatha-darshana-report-${new Date().toISOString().slice(0, 10)}.csv`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    style={{
+                      padding: '6px 14px', border: '1px solid #27ae60', borderRadius: 6,
+                      background: '#fff', color: '#27ae60', cursor: 'pointer', fontSize: 12, fontWeight: 600,
+                    }}
+                  >
+                    📥 Export CSV
+                  </button>
+                  <button
+                    onClick={() => window.print()}
+                    style={{
+                      padding: '6px 14px', border: '1px solid #3498db', borderRadius: 6,
+                      background: '#fff', color: '#3498db', cursor: 'pointer', fontSize: 12, fontWeight: 600,
+                    }}
+                  >
+                    🖨️ Print
+                  </button>
+                </div>
+              </div>
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                  <thead>
+                    <tr style={{ borderBottom: '2px solid #5c3d2e' }}>
+                      <th style={{ textAlign: 'left', padding: '6px 6px', color: '#5c3d2e', fontSize: 11 }}>Inv #</th>
+                      <th style={{ textAlign: 'left', padding: '6px 6px', color: '#5c3d2e', fontSize: 11 }}>Date</th>
+                      <th style={{ textAlign: 'left', padding: '6px 6px', color: '#5c3d2e', fontSize: 11 }}>Customer</th>
+                      <th style={{ textAlign: 'left', padding: '6px 6px', color: '#5c3d2e', fontSize: 11 }}>Items</th>
+                      <th style={{ textAlign: 'right', padding: '6px 6px', color: '#5c3d2e', fontSize: 11 }}>Total</th>
+                      <th style={{ textAlign: 'center', padding: '6px 6px', color: '#5c3d2e', fontSize: 11 }}>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filtered.map((r, idx) => {
+                      const total = (r.selected_books as any[] || []).reduce((s: number, b: any) => s + ((b.cost || 200) * (b.volumes?.length || 1)), 0);
+                      const discountPct = r.discount_percent ?? 10;
+                      const finalTotal = total * (1 - discountPct / 100);
+                      return (
+                        <tr key={r.id} style={{ borderBottom: '1px solid #e0d5c5', background: idx % 2 === 0 ? '#fff' : '#fdfaf6' }}>
+                          <td style={{ padding: '6px 6px', fontWeight: 600, fontSize: 11 }}>
+                            <a href={`/invoice/${r.id}`} target="_blank" rel="noopener noreferrer" style={{ color: '#d4a574', textDecoration: 'none' }}>
+                              {r.invoice_number || `#${r.id.slice(0, 8)}`}
+                            </a>
+                          </td>
+                          <td style={{ padding: '6px 6px', fontSize: 11, color: '#7a6555' }}>{r.date || '—'}</td>
+                          <td style={{ padding: '6px 6px', fontWeight: 500, fontSize: 12 }}>{r.customer_name || '—'}</td>
+                          <td style={{ padding: '6px 6px', fontSize: 11, color: '#7a6555' }}>
+                            {(r.selected_books as any[] || []).map((b: any, i: number) => (
+                              <span key={i} style={{ display: 'inline-block', marginRight: 4, marginBottom: 2 }}>
+                                {b.book} ({b.volumes?.length || 1})
+                              </span>
+                            ))}
+                          </td>
+                          <td style={{ padding: '6px 6px', textAlign: 'right', fontWeight: 600, fontSize: 12, color: '#b8860b' }}>
+                            ₹{Math.round(finalTotal).toLocaleString('en-IN')}
+                          </td>
+                          <td style={{ padding: '6px 6px', textAlign: 'center' }}>
+                            <span style={{
+                              fontSize: 10, padding: '2px 6px', borderRadius: 4, fontWeight: 600,
+                              background: r.order_status === 'delivered' ? '#d4edda' : r.order_status === 'cancelled' ? '#f8d7da' : '#fff3cd',
+                              color: r.order_status === 'delivered' ? '#155724' : r.order_status === 'cancelled' ? '#721c24' : '#856404',
+                            }}>
+                              {r.order_status === 'delivered' ? 'Delivered' : r.order_status === 'cancelled' ? 'Cancelled' : 'Paid'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
       )}
