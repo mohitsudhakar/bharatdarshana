@@ -15,6 +15,10 @@ interface Submission {
   date: string | null;
   customer_name: string | null;
   phone: string | null;
+  address: string | null;
+  payment_mode: string | null;
+  order_status: string | null;
+  discount_percent: number | null;
   selected_books: SubmissionBook[];
   search_vector: string | null;
   created_at: string;
@@ -82,12 +86,20 @@ export default function InvoiceClient() {
   const books = sub.selected_books as SubmissionBook[];
 
   const totalCost = books.reduce((sum, b) => sum + ((b.cost || 200) * b.volumes.length), 0);
+  const discountPct = sub.discount_percent ?? 10;
+  const discountAmt = totalCost * (discountPct / 100);
+  const finalTotal = totalCost - discountAmt;
 
   return (
     <div id="invoice-page">
       <style>{printStyles}</style>
       <div style={pageStyle}>
         <div style={bannerStyle}>
+          <img
+            src="/logo.jpg"
+            alt="Bharatha Darshana logo"
+            style={{ maxWidth: 220, maxHeight: 90, objectFit: 'contain', display: 'block', margin: '0 auto 8px' }}
+          />
           <h1 style={titleStyle}>Bharatha Darshana</h1>
           <p style={subtitleStyle}>Order Invoice</p>
         </div>
@@ -112,6 +124,26 @@ export default function InvoiceClient() {
           <div style={customerLabel}>Srimati / Sri</div>
           <div style={customerName}>{customer}</div>
           {phone && <div style={customerPhone}>{phone}</div>}
+          {sub.address && <div style={{ fontSize: 12, color: '#999', marginTop: 4 }}>📍 {sub.address}</div>}
+          {sub.payment_mode && (
+            <div style={{ marginTop: 6 }}>
+              <span style={{
+                fontSize: 11, background: '#e8e0d0', padding: '2px 8px', borderRadius: 4,
+                color: '#5c3d2e', fontWeight: 600,
+              }}>
+                {sub.payment_mode}
+              </span>
+              {sub.order_status && (
+                <span style={{
+                  fontSize: 11, padding: '2px 8px', borderRadius: 4, fontWeight: 600, marginLeft: 6,
+                  background: sub.order_status === 'delivered' ? '#d4edda' : sub.order_status === 'cancelled' ? '#f8d7da' : '#fff3cd',
+                  color: sub.order_status === 'delivered' ? '#155724' : sub.order_status === 'cancelled' ? '#721c24' : '#856404',
+                }}>
+                  {sub.order_status === 'delivered' ? '✓ Delivered' : sub.order_status === 'cancelled' ? '✕ Cancelled' : sub.order_status || 'Paid'}
+                </span>
+              )}
+            </div>
+          )}
         </div>
         <table style={tableStyle}>
           <thead>
@@ -141,9 +173,25 @@ export default function InvoiceClient() {
           </tbody>
           <tfoot>
             <tr>
-              <td colSpan={3} style={{ ...tfootLabelStyle, textAlign: 'right' }}>Total</td>
-              <td style={{ ...tfootLabelStyle, textAlign: 'right', fontWeight: 700, fontSize: 15 }}>
+              <td colSpan={3} style={{ ...tfootLabelStyle, textAlign: 'right', padding: '6px 8px' }}>Subtotal</td>
+              <td style={{ ...tfootLabelStyle, textAlign: 'right', fontWeight: 600, fontSize: 13, padding: '6px 8px' }}>
                 ₹{totalCost.toLocaleString('en-IN')}
+              </td>
+            </tr>
+            {discountPct > 0 && (
+              <tr>
+                <td colSpan={3} style={{ ...tfootLabelStyle, textAlign: 'right', color: '#e74c3c', padding: '6px 8px' }}>
+                  Discount ({discountPct}%)
+                </td>
+                <td style={{ ...tfootLabelStyle, textAlign: 'right', fontWeight: 600, fontSize: 13, color: '#e74c3c', padding: '6px 8px' }}>
+                  −₹{discountAmt.toLocaleString('en-IN')}
+                </td>
+              </tr>
+            )}
+            <tr>
+              <td colSpan={3} style={{ ...tfootLabelStyle, textAlign: 'right', padding: '10px 8px 6px', borderTop: '2px solid #d4a574' }}>Total</td>
+              <td style={{ ...tfootLabelStyle, textAlign: 'right', fontWeight: 700, fontSize: 15, padding: '10px 8px 6px', borderTop: '2px solid #d4a574' }}>
+                ₹{finalTotal.toLocaleString('en-IN')}
               </td>
             </tr>
           </tfoot>
